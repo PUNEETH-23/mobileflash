@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sound Reactive VFX</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--fg:#eef0f4;--mute:#8b93a3;--ok:#4ade80;--warn:#fbbf24;--err:#f87171;--acc:#f5c542}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:17px/1.4 system-ui,sans-serif}
+main{width:min(420px,100% - 32px);background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px 24px}
+h1{margin:0 0 4px;font-size:22px}
+.sub{margin:0 0 22px;color:var(--mute);font-size:15px}
+#toggle{width:100%;padding:18px;border:0;border-radius:14px;background:var(--acc);color:#1a1400;font:600 18px inherit;font-family:inherit;cursor:pointer}
+#toggle.on{background:#2a2f3a;color:var(--fg)}
+#toggle:focus-visible,input:focus-visible{outline:3px solid #fff8;outline-offset:2px}
+.status{display:flex;align-items:center;gap:10px;margin:16px 0 20px;color:var(--mute);font-size:15px;min-height:24px}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--line);flex:none;transition:background .05s,box-shadow .05s}
+.dot.live{background:var(--ok)}
+.dot.fire{background:var(--acc);box-shadow:0 0 14px 4px var(--acc)}
+.dot.err{background:var(--err)}
+.status.err{color:var(--err)}
+.level{position:relative;height:14px;background:#0c0e12;border-radius:7px;overflow:hidden;border:1px solid var(--line)}
+.level i{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,var(--ok),var(--warn));transition:width .06s linear}
+.level b{position:absolute;top:0;bottom:0;width:2px;background:#fff;left:50%}
+.row{margin-top:22px}
+.row label{display:flex;justify-content:space-between;font-size:15px;margin-bottom:8px}
+.row output{color:var(--mute);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.note{margin:24px 0 0;color:var(--mute);font-size:13px}
+</style></head><body>
+<main>
+  <h1>Sound Reactive VFX</h1>
+  <p class="sub">Your phone’s torch flashes when it hears a clap or loud sound.</p>
+
+  <button id="toggle">Start listening</button>
+  <div id="statusRow" class="status" role="status"><span id="dot" class="dot"></span><span id="status">Ready</span></div>
+
+  <div class="level" aria-label="Sound level"><i id="bar"></i><b id="mark"></b></div>
+
+  <div class="row">
+    <label for="sens">Sensitivity <output id="sensOut">50</output></label>
+    <input id="sens" type="range" min="5" max="95" step="1" value="50">
+  </div>
+  <div class="row">
+    <label for="dur">Flash length <output id="durOut">100 ms</output></label>
+    <input id="dur" type="range" min="50" max="300" step="10" value="100">
+  </div>
+
+  <p class="note">Needs HTTPS plus camera and mic access. Don’t point at eyes, avoid photosensitive viewers, never use with real weapons.</p>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let session=null,starting=false;
+
+/* Fires on the first audio block over the threshold that also rises above the recent background level;
+   re-arms once the sound drops below 60% of the threshold. */
+function makeDetector(){let slow=0,armed=true;return(p,th)=>{let hit=false;if(armed){if(p>th&&p>slow*1.8+0.02){hit=true;armed=false;}}else if(p<th*0.6)armed=true;slow+=(p-slow)*0.02;return hit;};}
+
+/* Runs on the audio thread (128-sample blocks, ~2.7 ms). */
+const WORKLET=`${makeDetector}
+class Onset extends AudioWorkletProcessor{
+constructor(){super();this.d=makeDetector();this.th=.5;this.n=0;this.pk=0;this.port.onmessage=e=>{this.th=e.data;};}
+process(inputs){const ch=inputs[0][0];if(!ch)return true;let p=0;for(let i=0;i<ch.length;i++){const v=Math.abs(ch[i]);if(v>p)p=v;}
+if(this.d(p,this.th))this.port.postMessage({hit:1});
+if(p>this.pk)this.pk=p;if(++this.n>=16){this.port.postMessage({lvl:this.pk});this.n=0;this.pk=0;}
+return true;}}
+registerProcessor('onset',Onset);`;
+
+const threshold=()=>1-(+$('sens').value)/100;     // higher sensitivity = lower threshold
+function setStatus(text,state){
+  $('status').textContent=text;
+  $('dot').className='dot'+(state?' '+state:'');
+  $('statusRow').className='status'+(state==='err'?' err':'');
+}
+function syncSensitivity(){
+  $('sensOut').value=$('sens').value;
+  $('mark').style.left=(threshold()*100)+'%';
+  session?.node?.port.postMessage(threshold());
+}
+$('sens').oninput=syncSensitivity;
+$('dur').oninput=()=>$('durOut').value=$('dur').value+' ms';
+syncSensitivity();
+
+async function flash(s){
+  if(session!==s||s.busy)return;s.busy=true;
+  $('dot').className='dot fire';
+  try{
+    await s.track.applyConstraints({advanced:[{torch:true}]});
+    await sleep(+$('dur').value);                       // timed from torch-on
+  }catch(e){setStatus('Flash error: '+e.message,'err');}
+  finally{
+    if(s.track.readyState==='live')await s.track.applyConstraints({advanced:[{torch:false}]}).catch(()=>{s.track.stop();});
+    if(session===s&&$('dot').classList.contains('fire'))$('dot').className='dot live';
+    await sleep(250);s.busy=false;                      // caps rate below ~3 flashes/s
+  }
+}
+
+function setRunning(on){
+  $('toggle').textContent=on?'Stop':'Start listening';
+  $('toggle').classList.toggle('on',on);
+  if(!on)$('bar').style.width='0';
+}
+
+async function stop(msg='Stopped'){
+  const s=session;session=null;
+  if(s){s.stream?.getTracks().forEach(t=>t.stop());if(s.ctx.state!=='closed')await s.ctx.close().catch(()=>{});}
+  setRunning(false);setStatus(msg);
+}
+
+async function start(){
+  if(starting||session)return;
+  starting=true;setRunning(true);setStatus('Starting…');
+  let s;
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw Error('Open this page over HTTPS.');
+    if(!window.AudioWorkletNode)throw Error('This browser isn’t supported.');
+    s={ctx:new AudioContext({latencyHint:'interactive'}),busy:false};session=s;
+    await s.ctx.resume();
+    const stream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:'environment'},width:{ideal:320},height:{ideal:240},frameRate:{ideal:15}},
+      audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,latency:{ideal:0}}
+    });
+    if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
+    s.stream=stream;s.track=stream.getVideoTracks()[0];
+    if(!s.track.getCapabilities?.()?.torch)throw Error('No flashlight found on the rear camera.');
+
+    const url=URL.createObjectURL(new Blob([WORKLET],{type:'text/javascript'}));
+    try{await s.ctx.audioWorklet.addModule(url);}finally{URL.revokeObjectURL(url);}
+    if(session!==s)return;
+    const src=s.ctx.createMediaStreamSource(stream),node=new AudioWorkletNode(s.ctx,'onset'),mute=s.ctx.createGain();
+    mute.gain.value=0;src.connect(node);node.connect(mute);mute.connect(s.ctx.destination);  // silent sink keeps the node running
+    s.node=node;
+    node.port.onmessage=e=>{if(session!==s)return;if(e.data.hit)flash(s);else $('bar').style.width=(e.data.lvl*100)+'%';};
+    node.port.postMessage(threshold());
+    setStatus('Listening…','live');
+  }catch(e){
+    if(!s||session===s){await stop();setStatus(e.name==='NotAllowedError'?'Allow camera and microphone access.':e.message,'err');}
+  }finally{starting=false;}
+}
+
+$('toggle').onclick=()=>session?stop():start();
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&session)stop('Stopped (page hidden)');});
+</script></body></html>
